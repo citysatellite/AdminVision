@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="bg">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Админ панел — Гардероб</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Prata&family=Manrope:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:#f6f6f4;--card:#fff;--ink:#17181b;--mut:#66686f;--line:#e0e0dc;--acc:#641d31;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#131417;--card:#1b1d21;--ink:#eeece8;--mut:#9b9da4;--line:#2e3036;--acc:#e3b2bf;--on:#2a0912}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Manrope,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+h1,h2{font-family:Prata,Georgia,serif;font-weight:400}
+a{color:var(--acc)}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:3px;padding:10px 12px;min-width:0}
+input[type=checkbox]{accent-color:var(--acc)}
+button{cursor:pointer;user-select:none;transition:transform .15s,border-color .2s}
+button:active{transform:scale(.97)}
+.main,[aria-pressed=true]{background:var(--acc);color:var(--on);border-color:var(--acc);font-weight:600}
+form{display:grid;gap:10px}
+#login{max-width:340px;margin:16vh auto;padding:0 20px}
+header,main{max-width:860px;margin:auto;padding:12px 16px}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+nav{display:flex;gap:8px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:20px}
+.stats div{border-left:2px solid var(--acc);padding-left:10px;color:var(--mut)}
+.stats b{display:block;color:var(--ink);font:22px Prata,Georgia,serif}
+article{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:16px;margin-bottom:12px}
+#plist button{width:100%;margin-top:8px;text-align:left}
+dialog{margin:0 0 0 auto;height:100dvh;max-height:100dvh;width:min(460px,100%);border:0;padding:20px;background:var(--card);color:var(--ink)}
+dialog[open]{animation:in .25s ease-out}
+dialog::backdrop{background:#0008}
+@keyframes in{from{transform:translateX(48px);opacity:0}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+
+<form id="login">
+  <h1>Админ панел</h1>
+  <input name="email" type="email" placeholder="Имейл" required>
+  <input name="password" type="password" placeholder="Парола" required>
+  <button class="main">Влез</button>
+  <p id="err" role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header><nav><button data-tab="orders" aria-pressed="true">Поръчки</button><button data-tab="products" aria-pressed="false">Продукти</button></nav><button id="out">Изход</button></header>
+  <main>
+    <div class="stats" id="stats"></div>
+    <section id="orders"></section>
+    <section id="products" hidden><button id="add" class="main">Нов продукт</button><div id="plist"></div></section>
+  </main>
+</div>
+
+<dialog id="edit">
+  <form id="pf">
+    <h2>Продукт</h2>
+    <input name="name" placeholder="Име" required>
+    <input name="category" placeholder="Категория" list="cats" required><datalist id="cats"></datalist>
+    <input name="price" type="number" step="0.01" min="0" placeholder="Цена в €" required>
+    <textarea name="description" placeholder="Описание"></textarea>
+    <label>Снимка <input name="file" type="file" accept="image/*"></label>
+    <label for="vars">Наличности, по един ред: размер, цвят, брой</label>
+    <textarea id="vars" name="vars" rows="6" placeholder="M, Черен, 5"></textarea>
+    <label><input name="active" type="checkbox"> Видим в магазина</label>
+    <button class="main">Запази</button><button type="button" id="cancel">Отказ</button>
+    <p id="ferr" role="alert"></p>
+  </form>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+const db = supabase.createClient('https://dedwfkeopzrzsfjniohe.supabase.co','sb_publishable_9ed9rqyQAZirpq8MLNxHiQ_pGvslZ2I');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#'+c.charCodeAt(0)+';');
+const eur = n => new Intl.NumberFormat('bg-BG',{style:'currency',currency:'EUR'}).format(n);
+const STATUS = {new:'Нова',confirmed:'Потвърдена',shipped:'Изпратена',completed:'Завършена',cancelled:'Отказана',returned:'Върната'};
+const CLOSED = ['cancelled','returned'];
+const key = v => v.size + '|' + v.color;
+let products = [], current = null;
+
+async function start(){
+  const {data:{session}} = await db.auth.getSession();
+  if (!session) return;
+  const {data:ok} = await db.rpc('is_admin');
+  if (!ok) { await db.auth.signOut(); $('#err').textContent = 'Този профил няма админ права.'; return }
+  $('#login').hidden = true; $('#app').hidden = false; load();
+}
+
+async function load(){
+  const [o,p] = await Promise.all([
+    db.from('orders').select('*,order_items(*)').order('created_at',{ascending:false}),
+    db.from('products').select('*,variants(*)').order('created_at',{ascending:false})]);
+  if (o.error || p.error) return alert((o.error || p.error).message);
+  products = p.data;
+  const sales = o.data.filter(x => x.status === 'completed').reduce((a,x) => a + x.total, 0);
+  const low = products.flatMap(x => x.variants).filter(v => v.stock < 3).length;
+  $('#stats').innerHTML = [[o.data.filter(x => x.status === 'new').length,'нови поръчки'],[eur(sales),'оборот'],[low,'с малка наличност']]
+    .map(([n,t]) => `<div><b>${n}</b>${t}</div>`).join('');
+
+  $('#orders').innerHTML = o.data.map(x => `<article>
+    <div class="row"><b>№${x.id} ${esc(x.customer_name)}</b><b>${eur(x.total)}</b></div>
+    <p>${new Date(x.created_at).toLocaleString('bg-BG')}<br><a href="tel:${esc(x.phone)}">${esc(x.phone)}</a><br>${esc(x.delivery)}: ${esc(x.city)}, ${esc(x.address)}${x.note ? '<br>Бележка: '+esc(x.note) : ''}</p>
+    <ul>${x.order_items.map(i => `<li>${i.qty} × ${esc(i.title)}</li>`).join('')}</ul>
+    <select data-id="${x.id}" aria-label="Статус" ${CLOSED.includes(x.status) ? 'disabled' : ''}>${Object.entries(STATUS).map(([k,v]) => `<option value="${k}" ${k === x.status ? 'selected' : ''}>${v}</option>`).join('')}</select>
+  </article>`).join('') || '<p>Още няма поръчки.</p>';
+
+  $('#plist').innerHTML = products.map(x => `<button class="row" data-p="${x.id}"><span>${esc(x.name)}${x.active ? '' : ' (скрит)'}</span><span>${x.variants.reduce((a,v) => a + v.stock, 0)} бр., ${eur(x.price)}</span></button>`).join('') || '<p>Добави първия продукт.</p>';
+  $('#cats').innerHTML = [...new Set(products.map(x => x.category))].map(c => `<option value="${esc(c)}">`).join('');
+}
+
+function edit(product){
+  current = product;
+  const form = $('#pf'), f = form.elements;
+  form.reset(); $('#ferr').textContent = '';
+  for (const k of ['name','category','price','description']) f[k].value = product ? product[k] : '';
+  f.active.checked = product ? product.active : true;
+  f.vars.value = product ? product.variants.map(v => `${v.size}, ${v.color}, ${v.stock}`).join('\n') : '';
+  $('#edit').showModal();
+}
+
+$('#pf').onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target.elements, btn = e.submitter;
+  const fail = m => { $('#ferr').textContent = m; btn.disabled = false };
+  const rows = f.vars.value.split('\n').filter(l => l.trim()).map(l => {
+    const [size,color,stock] = l.split(',').map(s => s.trim());
+    return {size, color: color || '', stock: stock ? Number(stock) : NaN};
+  });
+  if (rows.some(r => !r.size || !Number.isInteger(r.stock) || r.stock < 0)) return fail('Всеки ред трябва да е: размер, цвят, брой.');
+  btn.disabled = true;
+  const record = {name:f.name.value, category:f.category.value, price:f.price.value, description:f.description.value, active:f.active.checked};
+  const file = f.file.files[0];
+  if (file) {
+    const path = crypto.randomUUID() + '.' + file.name.split('.').pop();
+    const {error} = await db.storage.from('products').upload(path, file);
+    if (error) return fail(error.message);
+    record.image_url = db.storage.from('products').getPublicUrl(path).data.publicUrl;
+  }
+  const query = current ? db.from('products').update(record).eq('id', current.id) : db.from('products').insert(record);
+  const {data,error} = await query.select('id').single();
+  if (error) return fail(error.message);
+  current = {id: data.id, variants: current ? current.variants : []};
+
+  // Записват се само променените редове; изтрит ред става с наличност 0
+  const before = new Map(current.variants.map(v => [key(v), v.stock]));
+  const listed = new Set(rows.map(key));
+  const changes = rows.filter(r => before.get(key(r)) !== r.stock)
+    .concat(current.variants.filter(v => !listed.has(key(v))).map(v => ({size:v.size, color:v.color, stock:0})))
+    .map(r => ({...r, product_id: data.id}));
+  if (changes.length) {
+    const {error} = await db.from('variants').upsert(changes, {onConflict:'product_id,size,color'});
+    if (error) return fail(error.message);
+  }
+  btn.disabled = false; $('#edit').close(); load();
+};
+
+$('#login').onsubmit = async e => {
+  e.preventDefault();
+  const {error} = await db.auth.signInWithPassword(Object.fromEntries(new FormData(e.target)));
+  if (error) { $('#err').textContent = 'Входът не успя. Провери имейла и паролата.'; return }
+  start();
+};
+$('#out').onclick = async () => { await db.auth.signOut(); location.reload() };
+$('nav').onclick = e => {
+  const tab = e.target.dataset.tab;
+  if (!tab) return;
+  for (const b of $('nav').children) b.setAttribute('aria-pressed', b === e.target);
+  $('#orders').hidden = tab !== 'orders';
+  $('#products').hidden = tab !== 'products';
+};
+$('#orders').onchange = async e => {
+  const s = e.target;
+  if (CLOSED.includes(s.value) && !confirm('Стоката ще се върне в склада и поръчката ще се затвори. Продължаваш ли?')) return load();
+  const {error} = await db.from('orders').update({status:s.value}).eq('id', s.dataset.id);
+  if (error) alert(error.message);
+  load();
+};
+$('#add').onclick = () => edit(null);
+$('#plist').onclick = e => {
+  const b = e.target.closest('[data-p]');
+  if (b) edit(products.find(x => x.id == b.dataset.p));
+};
+$('#cancel').onclick = () => { $('#edit').close(); load() };
+start();
+</script>
+</html>
